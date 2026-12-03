@@ -365,17 +365,25 @@ impl SigningKeyCache for InMemoryKeyCache {
 pub struct SignatureVerifier {
     client: Client,
     cache: Arc<dyn SigningKeyCache>,
-    /// Serialises outbound `/keys` fetches so a flood of forged deliveries
-    /// can't fan out into concurrent requests to Akahu.
-    fetch_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Per-key-id single-flight locks: concurrent deliveries signed with the
+    /// same new key share one `/keys` fetch; different ids don't wait on each other.
+    inflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Caps distinct concurrent `/keys` fetches. When full, new lookups are
+    /// rejected immediately (Akahu retries deliveries) rather than queued, so a
+    /// flood of forged key ids can neither amplify nor build an unbounded queue.
+    fetch_permits: Arc<tokio::sync::Semaphore>,
     /// Key ids Akahu recently said were unknown/expired, so we don't re-ask.
     rejected: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 /// How long a key id Akahu rejected is remembered.
 const REJECTED_KEY_TTL: Duration = Duration::from_secs(5 * 60);
-/// Upper bound on remembered rejected key ids.
+/// Upper bound on remembered rejected key ids (oldest evicted first).
 const REJECTED_KEY_MAX: usize = 1024;
+/// Max distinct `/keys` fetches in flight at once.
+const MAX_CONCURRENT_KEY_FETCHES: usize = 4;
+/// Timeout for a single `/keys` fetch, well inside Akahu's 5s delivery window.
+const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Akahu key ids are short opaque tokens; anything else is not worth a request.
 fn valid_key_id(key_id: &str) -> bool {
@@ -404,7 +412,8 @@ impl SignatureVerifier {
         Self {
             client,
             cache,
-            fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            fetch_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_KEY_FETCHES)),
             rejected: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -461,8 +470,15 @@ impl SignatureVerifier {
     fn remember_rejected(&self, key_id: &str) {
         let mut rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
         rejected.retain(|_, at| at.elapsed() < REJECTED_KEY_TTL);
-        if rejected.len() >= REJECTED_KEY_MAX {
-            rejected.clear();
+        while rejected.len() >= REJECTED_KEY_MAX {
+            let oldest = rejected
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => rejected.remove(&k),
+                None => break,
+            };
         }
         rejected.insert(key_id.to_owned(), Instant::now());
     }
@@ -477,20 +493,53 @@ impl SignatureVerifier {
             )));
         }
 
-        // One fetch at a time; whoever waited may find the key already cached.
-        let _guard = self.fetch_lock.lock().await;
-        if let Some(key) = self.cached_key(key_id) {
-            return Ok(key);
+        // Single-flight per key id: whoever waited may find the key already cached.
+        let flight = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(inflight.entry(key_id.to_owned()).or_default())
+        };
+        let result = async {
+            let _guard = flight.lock().await;
+            if let Some(key) = self.cached_key(key_id) {
+                return Ok(key);
+            }
+            if self.recently_rejected(key_id) {
+                return Err(Error::WebhookVerification(format!(
+                    "signing key {key_id} was recently rejected by Akahu"
+                )));
+            }
+            let _permit = self.fetch_permits.try_acquire().map_err(|_| {
+                Error::WebhookVerification(
+                    "too many signing key lookups in flight; retry later".into(),
+                )
+            })?;
+            self.fetch_key(key_id).await
         }
-        if self.recently_rejected(key_id) {
-            return Err(Error::WebhookVerification(format!(
-                "signing key {key_id} was recently rejected by Akahu"
-            )));
+        .await;
+        {
+            // Drop the per-key lock entry once nobody else holds it.
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if inflight
+                .get(key_id)
+                .is_some_and(|f| Arc::ptr_eq(f, &flight) && Arc::strong_count(f) <= 2)
+            {
+                inflight.remove(key_id);
+            }
         }
+        result
+    }
 
+    async fn fetch_key(&self, key_id: &str) -> Result<PublicKey> {
         let env: ItemEnvelope<serde_json::Value> = match self
             .client
-            .request(Method::GET, &["keys", key_id], Auth::App, &[], Body::Empty)
+            .request_with_timeout(
+                Method::GET,
+                &["keys", key_id],
+                Auth::App,
+                &[],
+                Body::Empty,
+                Some(KEY_FETCH_TIMEOUT),
+            )
             .await
         {
             Ok(env) => env,

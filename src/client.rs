@@ -251,11 +251,28 @@ impl Client {
         query: &[(&str, String)],
         body: Body,
     ) -> Result<T> {
+        self.request_with_timeout(method, segments, auth, query, body, None)
+            .await
+    }
+
+    /// [`Self::request`] with an optional per-request timeout overriding the client's.
+    pub(crate) async fn request_with_timeout<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        auth: Auth,
+        query: &[(&str, String)],
+        body: Body,
+        timeout: Option<Duration>,
+    ) -> Result<T> {
         let mut req = self
             .inner
             .http
             .request(method, self.url(segments))
             .header(header::ACCEPT, "application/json");
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
         if !query.is_empty() {
             req = req.query(query);
         }

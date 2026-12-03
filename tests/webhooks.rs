@@ -311,3 +311,62 @@ fn builder_debug_redacts_secrets() {
         "{dbg}"
     );
 }
+
+async fn slow_unknown_keys(server: &MockServer, ids: &[&str]) {
+    for id in ids {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/keys/{id}")))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_delay(std::time::Duration::from_millis(1500))
+                    .set_body_json(json!({ "success": false })),
+            )
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn slow_forged_key_lookup_does_not_block_genuine_key() {
+    let (server, verifier) = setup("test_pub_pkcs1.pem", 1).await;
+    slow_unknown_keys(&server, &["forged1"]).await;
+    let sig = sign(BODY);
+
+    let v = verifier.clone();
+    let s = sig.clone();
+    let forged = tokio::spawn(async move { v.verify(BODY, &s, "forged1").await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let started = std::time::Instant::now();
+    verifier.verify(BODY, &sig, "42").await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_millis(1000));
+    assert!(forged.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn excess_concurrent_key_lookups_are_rejected_not_queued() {
+    let (server, verifier) = setup("test_pub_pkcs1.pem", 0).await;
+    let ids = ["f1", "f2", "f3", "f4"];
+    slow_unknown_keys(&server, &ids).await;
+    let sig = sign(BODY);
+
+    let handles: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let (v, s, id) = (verifier.clone(), sig.clone(), id.to_string());
+            tokio::spawn(async move { v.verify(BODY, &s, &id).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let started = std::time::Instant::now();
+    let err = verifier.verify(BODY, &sig, "f5").await.unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    assert!(
+        matches!(err, Error::WebhookVerification(ref m) if m.contains("too many")),
+        "{err:?}"
+    );
+    for h in handles {
+        assert!(h.await.unwrap().is_err());
+    }
+}
