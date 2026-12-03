@@ -1,0 +1,52 @@
+use std::time::Duration;
+
+/// Result alias used throughout the crate.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Every error the SDK can return.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// 401/403: the app token, app secret or user token was rejected.
+    #[error("Akahu authentication failed (HTTP {status}): {message}")]
+    Auth { status: u16, message: String },
+
+    /// 429: back off for `retry_after` (when Akahu sent a `Retry-After` header).
+    #[error("Akahu rate limit hit (retry after {retry_after:?})")]
+    RateLimited { retry_after: Option<Duration> },
+
+    /// 404: the account / transaction / webhook / key does not exist.
+    #[error("Akahu resource not found: {message}")]
+    NotFound { message: String },
+
+    /// Any other non-2xx response. `body` is the raw response body.
+    #[error("Akahu API error (HTTP {status}): {body}")]
+    Api { status: u16, body: String },
+
+    /// Network / TLS / timeout failure before a response was received.
+    #[error("HTTP transport error: {0}")]
+    Transport(#[from] reqwest::Error),
+
+    /// A 2xx response whose body did not match the expected shape.
+    #[error("failed to decode Akahu response: {0}")]
+    Decode(#[from] serde_json::Error),
+
+    /// The client is missing something the call needs (e.g. a user token or app secret).
+    #[error("Akahu client misconfigured: {0}")]
+    Config(String),
+
+    /// A webhook failed signature verification or could not be parsed.
+    #[error("webhook verification failed: {0}")]
+    WebhookVerification(String),
+}
+
+impl Error {
+    /// True for errors worth retrying later (rate limits, 5xx, transport).
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Error::RateLimited { .. } | Error::Transport(_) => true,
+            Error::Api { status, .. } => *status >= 500,
+            _ => false,
+        }
+    }
+}

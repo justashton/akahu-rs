@@ -1,0 +1,27 @@
+{
+  "_id": "acc_1111111111111111111111111",
+  "_authorisation": "auth_1111111111111111111111111",
+  "_credentials": "creds_1111111111111111111111111",
+  "connection": {
+    "_id": "conn_cjgaawozb000001nyd111xixr",
+    "name": "ANZ",
+    "logo": "https://static.akahu.nz/outbound/images/connections/anz.png"
+  },
+  "name": "Everyday",
+  "formatted_account": "01-0123-0123456-00",
+  "status": "ACTIVE",
+  "type": "CHECKING",
+  "attributes": ["TRANSACTIONS", "PAYMENT_FROM", "PAYMENT_TO"],
+  "balance": {
+    "currency": "NZD",
+    "current": 1234.56,
+    "available": 1100.1,
+    "overdrawn": false
+  },
+  "refreshed": {
+    "balance": "2026-12-01T03:21:00.000Z",
+    "meta": "2026-12-01T03:21:00.000Z",
+    "transactions": "2026-12-01T03:21:00.000Z",
+    "party": "2026-11-30T03:21:00.000Z"
+  }
+}

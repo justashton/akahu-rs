@@ -1,0 +1,8 @@
+{
+  "_id": "acc_2222222222222222222222222",
+  "connection": { "name": "Kiwibank" },
+  "name": "Visa",
+  "status": "INACTIVE",
+  "type": "CREDITCARD",
+  "balance": { "currency": "NZD", "current": -512.3, "available": 4487.7, "limit": 5000 }
+}

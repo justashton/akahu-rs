@@ -1,0 +1,28 @@
+{
+  "_id": "trans_1111111111111111111111111",
+  "_account": "acc_1111111111111111111111111",
+  "_user": "user_1111111111111111111111111",
+  "_connection": "conn_cjgaawozb000001nyd111xixr",
+  "created_at": "2026-11-20T04:00:00.000Z",
+  "updated_at": "2026-11-20T04:00:00.000Z",
+  "date": "2026-11-19T11:00:00.000Z",
+  "description": "COUNTDOWN PONSONBY",
+  "amount": -12.34,
+  "balance": 1234.56,
+  "type": "EFTPOS",
+  "merchant": { "_id": "merchant_1", "name": "Countdown", "website": "countdown.co.nz" },
+  "category": {
+    "_id": "nzfcc_ckouvvyho001508ml0zyrj4og",
+    "name": "Supermarkets and grocery stores",
+    "groups": {
+      "personal_finance": { "_id": "group_clasr0ysw0011hk4m6hlxglu2", "name": "Food" }
+    }
+  },
+  "meta": {
+    "particulars": "PARTIC",
+    "code": "CODE",
+    "reference": "REF",
+    "other_account": "12-3456-7890123-00",
+    "card_suffix": "1234"
+  }
+}

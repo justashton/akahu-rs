@@ -1,0 +1,127 @@
+# akahu-rs
+
+Async Rust SDK for the [Akahu](https://developers.akahu.nz) NZ open banking API.
+It's built on `reqwest`, `serde`, `thiserror` and `tokio`, and uses `rust_decimal` for money.
+
+It's a private crate: it isn't on crates.io, so add it as a git dependency.
+
+```toml
+[dependencies]
+akahu = { git = "ssh://git@github.com/<org>/akahu-rs.git", tag = "v0.1.0" }
+```
+
+## Client
+
+```rust
+let akahu = akahu::Client::builder("app_token_...")
+    .app_secret("app_secret_...")      // OAuth, webhook verification
+    .user_token("user_token_...")      // optional default user token
+    // .base_url("http://localhost:8080/v1")   // e.g. a mock server
+    .build()?;
+
+// Per-user handle (cheap: shares the connection pool)
+let user = akahu.with_user_token(&token_from_db);
+```
+
+`Client` is `Clone + Send + Sync`. Build one at startup and share it.
+
+## OAuth
+
+```rust
+use akahu::Scope;
+
+let url = akahu.authorize_url("https://app.test/akahu/callback", &[Scope::EnduringConsent], Some(&csrf_state))?;
+// ...redirect the user, then on callback (within 60s):
+let token = akahu.exchange_code(&code, "https://app.test/akahu/callback").await?;
+// later
+akahu.with_user_token(&token.access_token).revoke().await?;
+```
+
+## Accounts, transactions and refresh
+
+```rust
+use akahu::chrono::{Duration, Utc};
+use akahu::futures_util::TryStreamExt;
+
+let me = user.me().await?;
+let accounts = user.accounts().list().await?;
+let account = user.accounts().get("acc_...").await?;
+
+// Settled transactions in (start, end], following Akahu's cursor across pages.
+let end = Utc::now();
+let txs: Vec<akahu::Transaction> = user
+    .transactions()
+    .list(end - Duration::days(30), end)
+    .try_collect()
+    .await?;
+
+// One page at a time, if you want to persist the cursor yourself
+let page = user.transactions().list_page(start, end, None).await?;   // page.next_cursor
+
+let pending = user.transactions().pending().await?;
+
+// Per account
+let acc_txs = user.accounts().transactions("acc_...").list(start, end);
+let acc_pending = user.accounts().transactions("acc_...").pending().await?;
+
+user.refresh().all().await?;
+user.refresh().account("acc_...").await?;
+```
+
+Amounts are `rust_decimal::Decimal`. They're parsed exactly from Akahu's JSON numbers, so `-12.34` stays `-12.34`.
+To get integer cents, call `tx.amount_cents()` or `akahu::to_cents(decimal)`. Both round half away from zero and return `Option<i64>`.
+
+Enums (`AccountType`, `TransactionType`, `WebhookType`, …) have an `Other(String)` fallback, so a new value from Akahu won't break deserialisation.
+
+## Webhooks
+
+```rust
+use akahu::{WebhookType, WebhookPayload};
+use akahu::webhooks::SignatureVerifier;
+
+let id = user.webhooks().subscribe(WebhookType::Transaction, Some(&user_id)).await?;
+user.webhooks().unsubscribe(&id).await?;
+
+// In your handler: build the verifier once and reuse it, because it caches signing keys.
+let verifier = SignatureVerifier::new(akahu.clone());     // client needs app_secret
+let event = verifier.verify_headers(&raw_body, &headers).await?;   // or .verify(body, sig, key_id)
+match event.payload {
+    WebhookPayload::TransactionDefaultUpdate { item_id, new_transaction_ids, .. } => { /* ... */ }
+    WebhookPayload::TokenDelete { item_id } => { /* user revoked access */ }
+    _ => {}
+}
+```
+
+Verification checks the RSA-SHA256 (PKCS#1 v1.5) signature in `X-Akahu-Signature` against the raw body.
+It fetches the key named in `X-Akahu-Signing-Key` from `GET /keys/{id}` with app Basic auth and caches it.
+The default cache is in-memory with a 12h TTL, and it drops old keys when the key id changes.
+To share keys across processes, implement `webhooks::SigningKeyCache` (Redis, DB) and pass it to `SignatureVerifier::with_cache`.
+
+`WebhookEvent::from_slice` parses a body *without* verifying it. Use it only for bodies you've already verified.
+
+## Errors
+
+`akahu::Error`:
+
+| Variant | When |
+|---|---|
+| `Auth { status, message }` | 401 / 403 |
+| `RateLimited { retry_after }` | 429. `retry_after` comes from the `Retry-After` header |
+| `NotFound { message }` | 404 |
+| `Api { status, body }` | Any other non-2xx response |
+| `Transport(reqwest::Error)` | Network, TLS or timeout errors |
+| `Decode` | A 2xx response with an unexpected shape |
+| `Config` | Missing user token or app secret |
+| `WebhookVerification` | Bad signature, unknown or expired key, or a malformed body |
+
+`err.is_retryable()` is true for rate limits, 5xx responses and transport errors.
+
+## Development
+
+```sh
+cargo test                          # wiremock fixtures for every endpoint, pagination, webhook signatures
+cargo clippy --all-targets -- -D warnings
+AKAHU_APP_TOKEN=... AKAHU_USER_TOKEN=... cargo run --example smoke
+```
+
+Test RSA keys in `tests/fixtures/*.pem` are throwaway keys generated for the test suite.
