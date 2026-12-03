@@ -259,3 +259,55 @@ fn parses_every_payload_type() {
 
     assert!(WebhookEvent::from_slice(b"not json").is_err());
 }
+
+#[tokio::test]
+async fn rejected_key_ids_are_not_refetched_and_malformed_ids_never_fetched() {
+    let (server, verifier) = setup("test_pub_pkcs1.pem", 0).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/keys/99"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({ "success": false })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let sig = sign(BODY);
+    for _ in 0..3 {
+        let err = verifier.verify(BODY, &sig, "99").await.unwrap_err();
+        assert!(matches!(err, Error::WebhookVerification(_)), "{err:?}");
+    }
+    let long = "x".repeat(65);
+    for bad in ["../me", "a b", long.as_str()] {
+        let err = verifier.verify(BODY, &sig, bad).await.unwrap_err();
+        assert!(
+            matches!(err, Error::WebhookVerification(ref m) if m.contains("malformed")),
+            "{bad}: {err:?}"
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_deliveries_fetch_key_once() {
+    let (_server, verifier) = setup("test_pub_pkcs1.pem", 1).await;
+    let sig = sign(BODY);
+    let results =
+        futures::future::join_all((0..10).map(|_| verifier.verify(BODY, &sig, "42"))).await;
+    assert!(results.iter().all(Result::is_ok));
+}
+
+#[test]
+fn builder_debug_redacts_secrets() {
+    let b = Client::builder(APP)
+        .app_secret("super_secret")
+        .user_token("user_secret");
+    let dbg = format!("{b:?}");
+    assert!(
+        !dbg.contains("super_secret") && !dbg.contains("user_secret"),
+        "{dbg}"
+    );
+    let c = b.build().unwrap();
+    let dbg = format!("{c:?}");
+    assert!(
+        !dbg.contains("super_secret") && !dbg.contains("user_secret"),
+        "{dbg}"
+    );
+}

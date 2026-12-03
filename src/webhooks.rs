@@ -365,6 +365,25 @@ impl SigningKeyCache for InMemoryKeyCache {
 pub struct SignatureVerifier {
     client: Client,
     cache: Arc<dyn SigningKeyCache>,
+    /// Serialises outbound `/keys` fetches so a flood of forged deliveries
+    /// can't fan out into concurrent requests to Akahu.
+    fetch_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Key ids Akahu recently said were unknown/expired, so we don't re-ask.
+    rejected: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+/// How long a key id Akahu rejected is remembered.
+const REJECTED_KEY_TTL: Duration = Duration::from_secs(5 * 60);
+/// Upper bound on remembered rejected key ids.
+const REJECTED_KEY_MAX: usize = 1024;
+
+/// Akahu key ids are short opaque tokens; anything else is not worth a request.
+fn valid_key_id(key_id: &str) -> bool {
+    !key_id.is_empty()
+        && key_id.len() <= 64
+        && key_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 impl std::fmt::Debug for SignatureVerifier {
@@ -382,7 +401,12 @@ impl SignatureVerifier {
     }
 
     pub fn with_cache(client: Client, cache: Arc<dyn SigningKeyCache>) -> Self {
-        Self { client, cache }
+        Self {
+            client,
+            cache,
+            fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            rejected: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// Verify `body` (the exact raw bytes received) and parse it.
@@ -392,6 +416,11 @@ impl SignatureVerifier {
         if signature.is_empty() || key_id.is_empty() {
             return Err(Error::WebhookVerification(
                 "missing signature or signing key id".into(),
+            ));
+        }
+        if !valid_key_id(key_id) {
+            return Err(Error::WebhookVerification(
+                "malformed signing key id".into(),
             ));
         }
         let sig = BASE64
@@ -416,26 +445,70 @@ impl SignatureVerifier {
             .await
     }
 
+    fn cached_key(&self, key_id: &str) -> Option<PublicKey> {
+        self.cache
+            .get(key_id)
+            .and_then(|pem| parse_public_key(&pem).ok())
+    }
+
+    fn recently_rejected(&self, key_id: &str) -> bool {
+        let rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+        rejected
+            .get(key_id)
+            .is_some_and(|at| at.elapsed() < REJECTED_KEY_TTL)
+    }
+
+    fn remember_rejected(&self, key_id: &str) {
+        let mut rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+        rejected.retain(|_, at| at.elapsed() < REJECTED_KEY_TTL);
+        if rejected.len() >= REJECTED_KEY_MAX {
+            rejected.clear();
+        }
+        rejected.insert(key_id.to_owned(), Instant::now());
+    }
+
     async fn public_key(&self, key_id: &str) -> Result<PublicKey> {
-        if let Some(pem) = self.cache.get(key_id)
-            && let Ok(key) = parse_public_key(&pem)
-        {
+        if let Some(key) = self.cached_key(key_id) {
             return Ok(key);
         }
-        let env: ItemEnvelope<serde_json::Value> = self
+        if self.recently_rejected(key_id) {
+            return Err(Error::WebhookVerification(format!(
+                "signing key {key_id} was recently rejected by Akahu"
+            )));
+        }
+
+        // One fetch at a time; whoever waited may find the key already cached.
+        let _guard = self.fetch_lock.lock().await;
+        if let Some(key) = self.cached_key(key_id) {
+            return Ok(key);
+        }
+        if self.recently_rejected(key_id) {
+            return Err(Error::WebhookVerification(format!(
+                "signing key {key_id} was recently rejected by Akahu"
+            )));
+        }
+
+        let env: ItemEnvelope<serde_json::Value> = match self
             .client
             .request(Method::GET, &["keys", key_id], Auth::App, &[], Body::Empty)
             .await
-            .map_err(|e| match e {
-                // Unknown or expired key ids mean the delivery can't be trusted.
-                Error::NotFound { message } => {
-                    Error::WebhookVerification(format!("unknown signing key {key_id}: {message}"))
-                }
-                Error::Api { status: 400, body } => {
-                    Error::WebhookVerification(format!("signing key {key_id} rejected: {body}"))
-                }
-                other => other,
-            })?;
+        {
+            Ok(env) => env,
+            // Unknown or expired key ids mean the delivery can't be trusted.
+            Err(Error::NotFound { message }) => {
+                self.remember_rejected(key_id);
+                return Err(Error::WebhookVerification(format!(
+                    "unknown signing key {key_id}: {message}"
+                )));
+            }
+            Err(Error::Api { status: 400, body }) => {
+                self.remember_rejected(key_id);
+                return Err(Error::WebhookVerification(format!(
+                    "signing key {key_id} rejected: {body}"
+                )));
+            }
+            Err(other) => return Err(other),
+        };
         let pem = extract_pem(&env.item).ok_or_else(|| {
             Error::WebhookVerification(format!("Akahu returned no public key for {key_id}"))
         })?;
