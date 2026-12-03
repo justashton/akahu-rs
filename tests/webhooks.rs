@@ -362,11 +362,30 @@ async fn excess_concurrent_key_lookups_are_rejected_not_queued() {
     let started = std::time::Instant::now();
     let err = verifier.verify(BODY, &sig, "f5").await.unwrap_err();
     assert!(started.elapsed() < std::time::Duration::from_millis(500));
-    assert!(
-        matches!(err, Error::WebhookVerification(ref m) if m.contains("too many")),
-        "{err:?}"
-    );
+    assert!(matches!(err, Error::WebhookKeyLookupBusy), "{err:?}");
+    assert!(err.is_retryable());
     for h in handles {
         assert!(h.await.unwrap().is_err());
     }
+}
+
+#[tokio::test]
+async fn cancelled_lookups_release_their_slot() {
+    let (server, verifier) = setup("test_pub_pkcs1.pem", 1).await;
+    let ids: Vec<String> = (0..40).map(|i| format!("gone{i}")).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    slow_unknown_keys(&server, &refs).await;
+    let sig = sign(BODY);
+
+    // Start and then abort many lookups mid-flight (e.g. client disconnects).
+    for id in &ids {
+        let (v, s, id) = (verifier.clone(), sig.clone(), id.clone());
+        let h = tokio::spawn(async move { v.verify(BODY, &s, &id).await });
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        h.abort();
+        let _ = h.await;
+    }
+    // If aborted lookups leaked their slots, the in-flight cap would now
+    // reject this genuine key with WebhookKeyLookupBusy.
+    verifier.verify(BODY, &sig, "42").await.unwrap();
 }

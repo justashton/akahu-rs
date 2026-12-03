@@ -355,6 +355,13 @@ impl SigningKeyCache for InMemoryKeyCache {
 
 /// Verifies inbound webhook deliveries.
 ///
+/// Build one and share it (it's `Clone`) so the key cache and the lookup limits
+/// apply across all deliveries. Lookups of unknown key ids are bounded. When
+/// the limits are hit, `verify` returns the retryable
+/// [`Error::WebhookKeyLookupBusy`]: reply with a 5xx and Akahu redelivers. A
+/// sustained flood of forged key ids can still delay deliveries signed with a
+/// newly rotated key, so rate-limit the webhook route by source before verifying.
+///
 /// ```no_run
 /// # async fn handle(akahu: akahu::Client, headers: reqwest::header::HeaderMap, body: Vec<u8>) -> akahu::Result<()> {
 /// let verifier = akahu::webhooks::SignatureVerifier::new(akahu); // build once, reuse
@@ -367,7 +374,7 @@ pub struct SignatureVerifier {
     cache: Arc<dyn SigningKeyCache>,
     /// Per-key-id single-flight locks: concurrent deliveries signed with the
     /// same new key share one `/keys` fetch; different ids don't wait on each other.
-    inflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    inflight: Arc<Mutex<HashMap<String, Flight>>>,
     /// Caps distinct concurrent `/keys` fetches. When full, new lookups are
     /// rejected immediately (Akahu retries deliveries) rather than queued, so a
     /// flood of forged key ids can neither amplify nor build an unbounded queue.
@@ -380,10 +387,56 @@ pub struct SignatureVerifier {
 const REJECTED_KEY_TTL: Duration = Duration::from_secs(5 * 60);
 /// Upper bound on remembered rejected key ids (oldest evicted first).
 const REJECTED_KEY_MAX: usize = 1024;
+/// Max distinct key ids with lookups in progress (fetching or waiting).
+const MAX_INFLIGHT_KEY_IDS: usize = 16;
 /// Max distinct `/keys` fetches in flight at once.
 const MAX_CONCURRENT_KEY_FETCHES: usize = 4;
 /// Timeout for a single `/keys` fetch, well inside Akahu's 5s delivery window.
 const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// A per-key-id single-flight slot, with an explicit count of the deliveries using it.
+#[derive(Default)]
+struct Flight {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    users: usize,
+}
+
+/// Holds a slot in `inflight`; releasing it (including on cancellation, since
+/// this runs in `Drop`) removes the slot once its last user is gone.
+struct FlightGuard<'a> {
+    inflight: &'a Mutex<HashMap<String, Flight>>,
+    key_id: &'a str,
+}
+
+impl<'a> FlightGuard<'a> {
+    /// Join (or create) the slot for `key_id`. Fails if too many distinct key
+    /// ids are already being looked up.
+    fn join(
+        inflight: &'a Mutex<HashMap<String, Flight>>,
+        key_id: &'a str,
+    ) -> Result<(Self, Arc<tokio::sync::Mutex<()>>)> {
+        let mut map = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(key_id) && map.len() >= MAX_INFLIGHT_KEY_IDS {
+            return Err(Error::WebhookKeyLookupBusy);
+        }
+        let flight = map.entry(key_id.to_owned()).or_default();
+        flight.users += 1;
+        let lock = Arc::clone(&flight.lock);
+        Ok((Self { inflight, key_id }, lock))
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flight) = map.get_mut(self.key_id) {
+            flight.users = flight.users.saturating_sub(1);
+            if flight.users == 0 {
+                map.remove(self.key_id);
+            }
+        }
+    }
+}
 
 /// Akahu key ids are short opaque tokens; anything else is not worth a request.
 fn valid_key_id(key_id: &str) -> bool {
@@ -494,39 +547,22 @@ impl SignatureVerifier {
         }
 
         // Single-flight per key id: whoever waited may find the key already cached.
-        let flight = {
-            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(inflight.entry(key_id.to_owned()).or_default())
-        };
-        let result = async {
-            let _guard = flight.lock().await;
-            if let Some(key) = self.cached_key(key_id) {
-                return Ok(key);
-            }
-            if self.recently_rejected(key_id) {
-                return Err(Error::WebhookVerification(format!(
-                    "signing key {key_id} was recently rejected by Akahu"
-                )));
-            }
-            let _permit = self.fetch_permits.try_acquire().map_err(|_| {
-                Error::WebhookVerification(
-                    "too many signing key lookups in flight; retry later".into(),
-                )
-            })?;
-            self.fetch_key(key_id).await
+        // The guard releases the slot on every exit path, including cancellation.
+        let (_slot, lock) = FlightGuard::join(&self.inflight, key_id)?;
+        let _turn = lock.lock().await;
+        if let Some(key) = self.cached_key(key_id) {
+            return Ok(key);
         }
-        .await;
-        {
-            // Drop the per-key lock entry once nobody else holds it.
-            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if inflight
-                .get(key_id)
-                .is_some_and(|f| Arc::ptr_eq(f, &flight) && Arc::strong_count(f) <= 2)
-            {
-                inflight.remove(key_id);
-            }
+        if self.recently_rejected(key_id) {
+            return Err(Error::WebhookVerification(format!(
+                "signing key {key_id} was recently rejected by Akahu"
+            )));
         }
-        result
+        let _permit = self
+            .fetch_permits
+            .try_acquire()
+            .map_err(|_| Error::WebhookKeyLookupBusy)?;
+        self.fetch_key(key_id).await
     }
 
     async fn fetch_key(&self, key_id: &str) -> Result<PublicKey> {

@@ -97,6 +97,28 @@ It fetches the key named in `X-Akahu-Signing-Key` from `GET /keys/{id}` with app
 The default cache is in-memory with a 12h TTL, and it drops old keys when the key id changes.
 To share keys across processes, implement `webhooks::SigningKeyCache` (Redis, DB) and pass it to `SignatureVerifier::with_cache`.
 
+### Hardening the webhook route
+
+`SignatureVerifier` looks up unknown key ids on demand, so it bounds the work that forged deliveries can cause:
+- It rejects malformed key ids before making any request.
+- It shares one `/keys` fetch between deliveries signed with the same key id.
+- It runs at most 4 fetches and tracks at most 16 key ids at once.
+- It times out each fetch after 4 seconds.
+- It remembers key ids Akahu rejected for 5 minutes.
+
+When those limits are hit, `verify` returns `Error::WebhookKeyLookupBusy`, which is retryable. Keys already in the cache are never blocked.
+The SDK can't tell a forged unknown key id from a genuinely new one without asking Akahu.
+That means a sustained flood of forged key ids can still delay verifying deliveries signed with a newly rotated key until the flood stops.
+To protect against that, rate-limit the webhook route by source IP before calling the verifier.
+
+How to respond to Akahu, depending on what `verify` returns:
+
+| Result | Respond with |
+|---|---|
+| `Ok(event)` | 200, then process the event asynchronously. Akahu expects a reply within 5 seconds. |
+| `err.is_retryable()` is true | 503. Akahu retries for up to a day. |
+| `Error::WebhookVerification` | 401. Don't process it. |
+
 `WebhookEvent::from_slice` parses a body *without* verifying it. Use it only for bodies you've already verified.
 
 ## Errors
@@ -113,8 +135,9 @@ To share keys across processes, implement `webhooks::SigningKeyCache` (Redis, DB
 | `Decode` | A 2xx response with an unexpected shape |
 | `Config` | Missing user token or app secret |
 | `WebhookVerification` | Bad signature, unknown or expired key, or a malformed body |
+| `WebhookKeyLookupBusy` | Too many signing-key lookups are in progress. Retryable |
 
-`err.is_retryable()` is true for rate limits, 5xx responses and transport errors.
+`err.is_retryable()` is true for rate limits, 5xx responses, transport errors and `WebhookKeyLookupBusy`.
 
 ## Development
 

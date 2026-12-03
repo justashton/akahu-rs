@@ -38,13 +38,19 @@ pub enum Error {
     /// A webhook failed signature verification or could not be parsed.
     #[error("webhook verification failed: {0}")]
     WebhookVerification(String),
+
+    /// Too many webhook signing-key lookups are already in progress (likely a
+    /// flood of deliveries with forged key ids). Nothing was verified; respond
+    /// with a 5xx so Akahu redelivers later.
+    #[error("too many webhook signing key lookups in progress; retry later")]
+    WebhookKeyLookupBusy,
 }
 
 impl Error {
     /// True for errors worth retrying later (rate limits, 5xx, transport).
     pub fn is_retryable(&self) -> bool {
         match self {
-            Error::RateLimited { .. } | Error::Transport(_) => true,
+            Error::RateLimited { .. } | Error::Transport(_) | Error::WebhookKeyLookupBusy => true,
             Error::Api { status, .. } => *status >= 500,
             _ => false,
         }
