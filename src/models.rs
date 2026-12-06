@@ -34,7 +34,7 @@ pub(crate) mod decimal {
 
     struct DecimalVisitor;
 
-    impl Visitor<'_> for DecimalVisitor {
+    impl<'de> Visitor<'de> for DecimalVisitor {
         type Value = Decimal;
 
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -62,7 +62,17 @@ pub(crate) mod decimal {
                 .or_else(|_| Decimal::from_scientific(v.trim()))
                 .map_err(E::custom)
         }
+        // With serde_json's `arbitrary_precision` feature on anywhere in the build,
+        // `deserialize_any` hands numbers over as a single-entry map holding the exact digits.
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Decimal, A::Error> {
+            match map.next_entry::<String, String>()? {
+                Some((key, digits)) if key == ARBITRARY_PRECISION_TOKEN => self.visit_str(&digits),
+                _ => Err(de::Error::invalid_type(de::Unexpected::Map, &self)),
+            }
+        }
     }
+
+    const ARBITRARY_PRECISION_TOKEN: &str = "$serde_json::private::Number";
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
         d.deserialize_any(DecimalVisitor)

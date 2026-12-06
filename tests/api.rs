@@ -607,3 +607,22 @@ fn decimal_amounts_are_exact() {
     assert_eq!(akahu::to_cents(dec("-0.005")), Some(-1));
     assert_eq!(akahu::to_cents(dec("19.99")), Some(1999));
 }
+
+#[test]
+fn amounts_decode_when_serde_json_arbitrary_precision_is_on() {
+    // What `deserialize_any` sees for a number once any crate in the build enables the feature.
+    let exact = |digits: &str| json!({ "$serde_json::private::Number": digits });
+    let balance: akahu::Balance = serde_json::from_value(json!({
+        "currency": "NZD",
+        "current": exact("-446332.83"),
+        "available": exact("12.5"),
+    }))
+    .unwrap();
+
+    assert_eq!(balance.current, dec("-446332.83"));
+    assert_eq!(balance.available, Some(dec("12.5")));
+    assert_eq!(balance.limit, None);
+
+    let other_map = serde_json::from_value::<akahu::Balance>(json!({ "current": { "amount": 1 } }));
+    assert!(other_map.is_err());
+}
