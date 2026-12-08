@@ -27,6 +27,10 @@ pub enum Error {
     #[error("HTTP transport error: {0}")]
     Transport(#[from] reqwest::Error),
 
+    /// The response body was larger than the client's `max_response_bytes`.
+    #[error("Akahu response exceeded {limit} bytes")]
+    ResponseTooLarge { limit: u64 },
+
     /// A 2xx response whose body did not match the expected shape.
     #[error("failed to decode Akahu response: {0}")]
     Decode(#[from] serde_json::Error),

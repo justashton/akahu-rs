@@ -198,6 +198,16 @@ string_enum! {
 }
 
 string_enum! {
+    /// How Akahu reaches an institution.
+    pub enum ConnectionType {
+        /// Akahu's own integration (screen scraping).
+        Classic => "classic",
+        /// The institution's official open-banking API.
+        Official => "official",
+    }
+}
+
+string_enum! {
     /// Transaction type.
     pub enum TransactionType {
         Credit => "CREDIT",
@@ -239,6 +249,129 @@ pub struct Account {
     pub refreshed: Option<Refreshed>,
     #[serde(default)]
     pub attributes: Vec<String>,
+    /// Account-type or institution-specific extras. `None` when Akahu sent none,
+    /// or sent a shape this SDK can't read, so `meta` never fails the account.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub meta: Option<AccountMeta>,
+}
+
+/// Loosely specified per-account extras. Akahu says to treat every field as optional.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountMeta {
+    /// The holder name as the provider shows it (the name on a bank statement).
+    #[serde(default)]
+    pub holder: Option<String>,
+    /// A joint account where only the authorising party is named (official connections only).
+    #[serde(default)]
+    pub has_unlisted_holders: Option<bool>,
+    /// How to pay into an account that isn't a bank account, such as a KiwiSaver.
+    #[serde(default, deserialize_with = "lenient")]
+    pub payment_details: Option<PaymentDetails>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub loan_details: Option<LoanDetails>,
+    /// Investment breakdown, passed straight through from the integration.
+    #[serde(default)]
+    pub breakdown: Option<serde_json::Value>,
+    /// Investment portfolio, passed straight through from the integration.
+    #[serde(default)]
+    pub portfolio: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaymentDetails {
+    #[serde(default)]
+    pub account_holder: Option<String>,
+    #[serde(default)]
+    pub account_number: Option<String>,
+    #[serde(default)]
+    pub particulars: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub reference: Option<String>,
+    /// In dollars.
+    #[serde(
+        default,
+        with = "decimal::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub minimum_amount: Option<Decimal>,
+}
+
+/// A loan's terms, when the lender shares them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoanDetails {
+    /// For example `HOME`; `UNKNOWN` when Akahu can't tell.
+    #[serde(default)]
+    pub purpose: Option<String>,
+    /// For example `TABLE`; `UNKNOWN` when Akahu can't tell.
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub interest: Option<LoanInterest>,
+    #[serde(default)]
+    pub is_interest_only: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub interest_only_expires_at: Option<DateTime<Utc>>,
+    /// The loan's full term. Akahu doesn't document its shape, so it is passed through.
+    #[serde(default)]
+    pub term: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub matures_at: Option<DateTime<Utc>>,
+    /// The amount originally borrowed.
+    #[serde(
+        default,
+        with = "decimal::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub initial_principal: Option<Decimal>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub repayment: Option<LoanRepayment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoanInterest {
+    /// As Akahu sends it; for example `6.49` for 6.49%.
+    #[serde(
+        default,
+        with = "decimal::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate: Option<Decimal>,
+    /// For example `FIXED`.
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoanRepayment {
+    /// For example `MONTHLY`.
+    #[serde(default)]
+    pub frequency: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub next_date: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        with = "decimal::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_amount: Option<Decimal>,
+}
+
+/// Reads an optional field, treating a value of the wrong shape as absent.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 /// Account balance. All amounts are in `currency` (usually NZD).
@@ -272,6 +405,9 @@ pub struct Connection {
     pub name: String,
     #[serde(default)]
     pub logo: Option<String>,
+    /// `None` on older payloads that don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_type: Option<ConnectionType>,
 }
 
 /// When each kind of data was last refreshed from the bank.

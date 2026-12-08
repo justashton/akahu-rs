@@ -626,3 +626,137 @@ fn amounts_decode_when_serde_json_arbitrary_precision_is_on() {
     let other_map = serde_json::from_value::<akahu::Balance>(json!({ "current": { "amount": 1 } }));
     assert!(other_map.is_err());
 }
+
+#[tokio::test]
+async fn account_meta_carries_loan_details_and_connection_type() {
+    let server = MockServer::start().await;
+    let mut loan = fixture("account.json");
+    loan["type"] = json!("LOAN");
+    loan["connection"]["connection_type"] = json!("official");
+    loan["meta"] = json!({
+        "holder": "A Baker",
+        "has_unlisted_holders": true,
+        "loan_details": {
+            "purpose": "HOME",
+            "type": "TABLE",
+            "interest": { "rate": 6.49, "type": "FIXED", "expires_at": "2027-03-01T00:00:00Z" },
+            "is_interest_only": false,
+            "term": { "years": 30 },
+            "matures_at": "2050-03-01T00:00:00Z",
+            "initial_principal": 650000,
+            "repayment": { "frequency": "MONTHLY", "next_date": "2026-12-15T00:00:00Z", "next_amount": 3912.55 }
+        }
+    });
+    Mock::given(method("GET"))
+        .and(path("/v1/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "success": true, "items": [loan] })),
+        )
+        .mount(&server)
+        .await;
+
+    let account = &client(&server).accounts().list().await.unwrap()[0];
+    assert_eq!(
+        account.connection.connection_type,
+        Some(akahu::ConnectionType::Official)
+    );
+
+    let meta = account.meta.as_ref().unwrap();
+    assert_eq!(meta.holder.as_deref(), Some("A Baker"));
+    assert_eq!(meta.has_unlisted_holders, Some(true));
+
+    let details = meta.loan_details.as_ref().unwrap();
+    assert_eq!(details.purpose.as_deref(), Some("HOME"));
+    assert_eq!(details.kind.as_deref(), Some("TABLE"));
+    assert_eq!(details.initial_principal, Some(dec("650000")));
+    assert_eq!(details.term, Some(json!({ "years": 30 })));
+    assert_eq!(
+        details.matures_at,
+        Some(Utc.with_ymd_and_hms(2050, 3, 1, 0, 0, 0).unwrap())
+    );
+
+    let interest = details.interest.as_ref().unwrap();
+    assert_eq!(interest.rate, Some(dec("6.49")));
+    assert_eq!(interest.kind.as_deref(), Some("FIXED"));
+
+    let repayment = details.repayment.as_ref().unwrap();
+    assert_eq!(repayment.frequency.as_deref(), Some("MONTHLY"));
+    assert_eq!(repayment.next_amount, Some(dec("3912.55")));
+}
+
+#[tokio::test]
+async fn unreadable_meta_never_fails_the_account() {
+    let server = MockServer::start().await;
+    let mut odd = fixture("account.json");
+    odd["connection"]["connection_type"] = json!("carrier pigeon");
+    odd["meta"] = json!({
+        "holder": "A Baker",
+        "loan_details": { "interest": { "rate": "not a number" }, "matures_at": "someday" },
+        "payment_details": "see branch"
+    });
+    let mut broken = fixture("credit_card.json");
+    broken["meta"] = json!("unexpected");
+    Mock::given(method("GET"))
+        .and(path("/v1/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "success": true, "items": [odd, broken] })),
+        )
+        .mount(&server)
+        .await;
+
+    let accounts = client(&server).accounts().list().await.unwrap();
+    assert_eq!(
+        accounts[0].connection.connection_type,
+        Some(akahu::ConnectionType::Other("carrier pigeon".into()))
+    );
+    let meta = accounts[0].meta.as_ref().unwrap();
+    assert_eq!(meta.holder.as_deref(), Some("A Baker"));
+    assert_eq!(meta.payment_details, None);
+    let details = meta.loan_details.as_ref().unwrap();
+    assert_eq!(details.interest, None);
+    assert_eq!(details.matures_at, None);
+    assert_eq!(accounts[1].meta, None);
+}
+
+#[test]
+fn loan_amounts_decode_when_serde_json_arbitrary_precision_is_on() {
+    let exact = |digits: &str| json!({ "$serde_json::private::Number": digits });
+    let meta: akahu::AccountMeta = serde_json::from_value(json!({
+        "loan_details": {
+            "interest": { "rate": exact("6.49") },
+            "initial_principal": exact("650000.00"),
+        }
+    }))
+    .unwrap();
+
+    let details = meta.loan_details.unwrap();
+    assert_eq!(details.interest.unwrap().rate, Some(dec("6.49")));
+    assert_eq!(details.initial_principal, Some(dec("650000.00")));
+}
+
+#[tokio::test]
+async fn oversized_responses_are_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "success": true, "items": [fixture("account.json")] })),
+        )
+        .mount(&server)
+        .await;
+
+    let small = Client::builder(APP)
+        .user_token(USER)
+        .base_url(format!("{}/v1", server.uri()))
+        .max_response_bytes(64)
+        .build()
+        .unwrap();
+    assert!(matches!(
+        small.accounts().list().await,
+        Err(Error::ResponseTooLarge { limit: 64 })
+    ));
+
+    assert_eq!(client(&server).accounts().list().await.unwrap().len(), 1);
+}

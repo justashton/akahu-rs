@@ -24,12 +24,14 @@ pub mod models;
 mod resources;
 pub mod webhooks;
 
-pub use client::{Client, ClientBuilder, DEFAULT_BASE_URL, DEFAULT_OAUTH_URL};
+pub use client::{
+    Client, ClientBuilder, DEFAULT_BASE_URL, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_OAUTH_URL,
+};
 pub use error::{Error, Result};
 pub use models::{
-    Account, AccountStatus, AccountType, Balance, Category, CategoryGroup, Connection, Merchant,
-    Page, PendingTransaction, Refreshed, Transaction, TransactionMeta, TransactionType, User,
-    to_cents,
+    Account, AccountMeta, AccountStatus, AccountType, Balance, Category, CategoryGroup, Connection,
+    ConnectionType, LoanDetails, LoanInterest, LoanRepayment, Merchant, Page, PaymentDetails,
+    PendingTransaction, Refreshed, Transaction, TransactionMeta, TransactionType, User, to_cents,
 };
 pub use resources::{Accounts, Refresh, Scope, TokenResponse, Transactions};
 pub use webhooks::{SignatureVerifier, WebhookEvent, WebhookPayload, WebhookType, Webhooks};

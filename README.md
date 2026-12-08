@@ -3,11 +3,11 @@
 Async Rust SDK for the [Akahu](https://developers.akahu.nz) NZ open banking API.
 It's built on `reqwest`, `serde`, `thiserror` and `tokio`, and uses `rust_decimal` for money.
 
-It's a private crate: it isn't on crates.io, so add it as a git dependency.
+It isn't on crates.io, so add it as a git dependency pinned to a commit:
 
 ```toml
 [dependencies]
-akahu = { git = "ssh://git@github.com/<org>/akahu-rs.git", tag = "v0.1.0" }
+akahu = { git = "https://github.com/justashton/akahu-rs.git", rev = "<commit>" }
 ```
 
 ## Client
@@ -17,6 +17,7 @@ let akahu = akahu::Client::builder("app_token_...")
     .app_secret("app_secret_...")      // OAuth, webhook verification
     .user_token("user_token_...")      // optional default user token
     // .base_url("http://localhost:8080/v1")   // e.g. a mock server
+    // .max_response_bytes(8 * 1024 * 1024)    // the default; bigger bodies are refused
     .build()?;
 
 // Per-user handle (cheap: shares the connection pool)
@@ -71,7 +72,12 @@ user.refresh().account("acc_...").await?;
 Amounts are `rust_decimal::Decimal`. They're parsed exactly from Akahu's JSON numbers, so `-12.34` stays `-12.34`.
 To get integer cents, call `tx.amount_cents()` or `akahu::to_cents(decimal)`. Both round half away from zero and return `Option<i64>`.
 
-Enums (`AccountType`, `TransactionType`, `WebhookType`, …) have an `Other(String)` fallback, so a new value from Akahu won't break deserialisation.
+Enums (`AccountType`, `TransactionType`, `ConnectionType`, `WebhookType`, …) have an `Other(String)` fallback, so a new value from Akahu won't break deserialisation.
+
+`account.connection.connection_type` says whether the institution is reached through its official open-banking API or Akahu's classic integration.
+
+`account.meta` carries what Akahu calls loosely specified extras: the holder name, payment details for accounts like KiwiSaver, investment breakdowns, and `loan_details` (purpose, interest rate and type, interest-only period, term, maturity, initial principal and next repayment).
+Every field is optional, and a part Akahu sends in an unexpected shape becomes `None` instead of failing the account.
 
 ## Webhooks
 
@@ -133,6 +139,7 @@ How to respond to Akahu, depending on what `verify` returns:
 | `Api { status, body }` | Any other non-2xx response |
 | `Transport(reqwest::Error)` | Network, TLS or timeout errors |
 | `Decode` | A 2xx response with an unexpected shape |
+| `ResponseTooLarge { limit }` | The body exceeded `max_response_bytes` |
 | `Config` | Missing user token or app secret |
 | `WebhookVerification` | Bad signature, unknown or expired key, or a malformed body |
 | `WebhookKeyLookupBusy` | Too many signing-key lookups are in progress. Retryable |

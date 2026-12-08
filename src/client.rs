@@ -13,6 +13,9 @@ pub const DEFAULT_BASE_URL: &str = "https://api.akahu.io/v1";
 /// Default Akahu OAuth consent screen URL.
 pub const DEFAULT_OAUTH_URL: &str = "https://oauth.akahu.nz";
 
+/// Default ceiling on a response body (8 MiB), well above a full page of transactions.
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_USER_AGENT: &str = concat!("akahu-rs/", env!("CARGO_PKG_VERSION"));
 
@@ -45,6 +48,7 @@ struct Inner {
     app_secret: Option<String>,
     base_url: Url,
     oauth_url: Url,
+    max_response_bytes: u64,
 }
 
 /// Async Akahu API client.
@@ -91,6 +95,7 @@ pub struct ClientBuilder {
     base_url: String,
     oauth_url: String,
     timeout: Duration,
+    max_response_bytes: u64,
     user_agent: String,
     http: Option<reqwest::Client>,
 }
@@ -110,6 +115,7 @@ impl std::fmt::Debug for ClientBuilder {
             .field("base_url", &self.base_url)
             .field("oauth_url", &self.oauth_url)
             .field("timeout", &self.timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -147,6 +153,14 @@ impl ClientBuilder {
         self
     }
 
+    /// Largest response body to read (default [`DEFAULT_MAX_RESPONSE_BYTES`]).
+    /// Anything bigger fails with [`Error::ResponseTooLarge`] instead of being
+    /// buffered into memory.
+    pub fn max_response_bytes(mut self, bytes: u64) -> Self {
+        self.max_response_bytes = bytes;
+        self
+    }
+
     /// `User-Agent` header. Ignored when [`Self::http_client`] is set.
     pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
         self.user_agent = ua.into();
@@ -180,6 +194,7 @@ impl ClientBuilder {
                 app_secret: self.app_secret.filter(|s| !s.is_empty()),
                 base_url,
                 oauth_url,
+                max_response_bytes: self.max_response_bytes,
             }),
             user_token: self.user_token.filter(|s| !s.is_empty()).map(Arc::from),
         })
@@ -207,6 +222,7 @@ impl Client {
             base_url: DEFAULT_BASE_URL.into(),
             oauth_url: DEFAULT_OAUTH_URL.into(),
             timeout: DEFAULT_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             user_agent: DEFAULT_USER_AGENT.into(),
             http: None,
         }
@@ -300,7 +316,7 @@ impl Client {
                 .body(value);
         }
         let resp = req.send().await?;
-        decode(resp).await
+        decode(resp, self.inner.max_response_bytes).await
     }
 
     pub(crate) async fn get<T: DeserializeOwned>(
@@ -329,7 +345,7 @@ impl Client {
     }
 }
 
-async fn decode<T: DeserializeOwned>(resp: Response) -> Result<T> {
+async fn decode<T: DeserializeOwned>(resp: Response, limit: u64) -> Result<T> {
     let status = resp.status();
     let retry_after = resp
         .headers()
@@ -337,7 +353,7 @@ async fn decode<T: DeserializeOwned>(resp: Response) -> Result<T> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(Duration::from_secs);
-    let bytes = resp.bytes().await?;
+    let bytes = read_body(resp, limit).await?;
 
     if status.is_success() {
         let slice: &[u8] = if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -363,6 +379,23 @@ async fn decode<T: DeserializeOwned>(resp: Response) -> Result<T> {
             body,
         },
     })
+}
+
+/// Reads the body, giving up as soon as it is known to exceed `limit` so an
+/// oversized or endless response is never buffered whole.
+async fn read_body(mut resp: Response, limit: u64) -> Result<Vec<u8>> {
+    let too_large = || Error::ResponseTooLarge { limit };
+    if resp.content_length().is_some_and(|len| len > limit) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if (body.len() + chunk.len()) as u64 > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Akahu errors look like `{"success":false,"message":"..."}`; OAuth ones use `error`.
