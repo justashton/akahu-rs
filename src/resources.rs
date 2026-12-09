@@ -168,6 +168,20 @@ impl Transactions<'_> {
         let env: ItemEnvelope<Transaction> = self.client.get(&["transactions", id], &[]).await?;
         Ok(env.item)
     }
+
+    /// `POST /transactions/ids`: the settled transactions with these ids, such as
+    /// a webhook's `new_transaction_ids`. Ids Akahu no longer has are left out.
+    pub async fn by_ids(&self, ids: &[impl AsRef<str>]) -> Result<Vec<Transaction>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
+        let env: ItemsEnvelope<Transaction> = self
+            .client
+            .post_read(&["transactions", "ids"], Body::json(&ids)?)
+            .await?;
+        Ok(env.items)
+    }
 }
 
 // ---------------------------------------------------------------- refresh

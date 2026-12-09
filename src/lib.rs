@@ -22,6 +22,7 @@ mod client;
 mod error;
 pub mod models;
 mod resources;
+mod retry;
 pub mod webhooks;
 
 pub use client::{
@@ -30,10 +31,12 @@ pub use client::{
 pub use error::{Error, Result};
 pub use models::{
     Account, AccountMeta, AccountStatus, AccountType, Balance, Category, CategoryGroup, Connection,
-    ConnectionType, LoanDetails, LoanInterest, LoanRepayment, Merchant, Page, PaymentDetails,
-    PendingTransaction, Refreshed, Transaction, TransactionMeta, TransactionType, User, to_cents,
+    ConnectionType, Conversion, LoanDetails, LoanInterest, LoanRepayment, Merchant, Page,
+    PaymentDetails, PendingTransaction, Refreshed, Transaction, TransactionMeta, TransactionType,
+    User, to_cents,
 };
 pub use resources::{Accounts, Refresh, Scope, TokenResponse, Transactions};
+pub use retry::{RetryPolicy, Throttle};
 pub use webhooks::{SignatureVerifier, WebhookEvent, WebhookPayload, WebhookType, Webhooks};
 
 // Re-exported so callers don't need matching versions of these crates.

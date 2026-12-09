@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::error::{Error, Result};
+use crate::retry::{RetryPolicy, Throttle};
 
 /// Default Akahu API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.akahu.io/v1";
@@ -30,6 +31,7 @@ pub(crate) enum Auth {
     None,
 }
 
+#[derive(Clone)]
 pub(crate) enum Body {
     Empty,
     /// Pre-serialised JSON.
@@ -49,6 +51,8 @@ struct Inner {
     base_url: Url,
     oauth_url: Url,
     max_response_bytes: u64,
+    retry: Option<RetryPolicy>,
+    throttle: Option<Arc<dyn Throttle>>,
 }
 
 /// Async Akahu API client.
@@ -98,6 +102,8 @@ pub struct ClientBuilder {
     max_response_bytes: u64,
     user_agent: String,
     http: Option<reqwest::Client>,
+    retry: Option<RetryPolicy>,
+    throttle: Option<Arc<dyn Throttle>>,
 }
 
 impl std::fmt::Debug for ClientBuilder {
@@ -116,6 +122,8 @@ impl std::fmt::Debug for ClientBuilder {
             .field("oauth_url", &self.oauth_url)
             .field("timeout", &self.timeout)
             .field("max_response_bytes", &self.max_response_bytes)
+            .field("retry", &self.retry)
+            .field("throttle", &self.throttle.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -167,6 +175,18 @@ impl ClientBuilder {
         self
     }
 
+    /// Retry read requests that fail with a 429, 5xx or transport error. Off by default.
+    pub fn retry(mut self, policy: RetryPolicy) -> Self {
+        self.retry = Some(policy);
+        self
+    }
+
+    /// Send every request through `throttle` first, and tell it about 429s.
+    pub fn throttle(mut self, throttle: Arc<dyn Throttle>) -> Self {
+        self.throttle = Some(throttle);
+        self
+    }
+
     /// Bring your own `reqwest::Client` (connection pool, proxy, middleware...).
     pub fn http_client(mut self, client: reqwest::Client) -> Self {
         self.http = Some(client);
@@ -195,6 +215,8 @@ impl ClientBuilder {
                 base_url,
                 oauth_url,
                 max_response_bytes: self.max_response_bytes,
+                retry: self.retry,
+                throttle: self.throttle,
             }),
             user_token: self.user_token.filter(|s| !s.is_empty()).map(Arc::from),
         })
@@ -225,6 +247,8 @@ impl Client {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             user_agent: DEFAULT_USER_AGENT.into(),
             http: None,
+            retry: None,
+            throttle: None,
         }
     }
 
@@ -273,6 +297,59 @@ impl Client {
 
     /// [`Self::request`] with an optional per-request timeout overriding the client's.
     pub(crate) async fn request_with_timeout<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        auth: Auth,
+        query: &[(&str, String)],
+        body: Body,
+        timeout: Option<Duration>,
+    ) -> Result<T> {
+        let read = method == Method::GET;
+        self.send(method, segments, auth, query, body, timeout, read)
+            .await
+    }
+
+    /// Sends the request, retrying it under the client's [`RetryPolicy`] when
+    /// `read` says repeating it can't change anything at Akahu.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        auth: Auth,
+        query: &[(&str, String)],
+        body: Body,
+        timeout: Option<Duration>,
+        read: bool,
+    ) -> Result<T> {
+        let policy = self.inner.retry.filter(|_| read);
+        let mut retry = 0;
+        loop {
+            if let Some(throttle) = &self.inner.throttle {
+                throttle.acquire().await;
+            }
+            let result = self
+                .send_once(method.clone(), segments, auth, query, body.clone(), timeout)
+                .await;
+            let error = match result {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            if let (Error::RateLimited { retry_after }, Some(throttle)) =
+                (&error, &self.inner.throttle)
+            {
+                throttle.rate_limited(*retry_after);
+            }
+            retry += 1;
+            match policy.and_then(|p| p.delay(retry, &error)) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Err(error),
+            }
+        }
+    }
+
+    async fn send_once<T: DeserializeOwned>(
         &self,
         method: Method,
         segments: &[&str],
@@ -337,6 +414,16 @@ impl Client {
             .await
     }
 
+    /// A `POST` that only reads, so it may be retried like a `GET`.
+    pub(crate) async fn post_read<T: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        body: Body,
+    ) -> Result<T> {
+        self.send(Method::POST, segments, Auth::User, &[], body, None, true)
+            .await
+    }
+
     pub(crate) async fn delete(&self, segments: &[&str]) -> Result<()> {
         let _: serde::de::IgnoredAny = self
             .request(Method::DELETE, segments, Auth::User, &[], Body::Empty)
@@ -351,8 +438,7 @@ async fn decode<T: DeserializeOwned>(resp: Response, limit: u64) -> Result<T> {
         .headers()
         .get(header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(Duration::from_secs);
+        .and_then(|v| parse_retry_after(v, chrono::Utc::now()));
     let bytes = read_body(resp, limit).await?;
 
     if status.is_success() {
@@ -366,8 +452,10 @@ async fn decode<T: DeserializeOwned>(resp: Response, limit: u64) -> Result<T> {
 
     let body = String::from_utf8_lossy(&bytes).into_owned();
     Err(match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Error::Auth {
-            status: status.as_u16(),
+        StatusCode::UNAUTHORIZED => Error::Unauthorized {
+            message: error_message(&body).unwrap_or_else(|| body.clone()),
+        },
+        StatusCode::FORBIDDEN => Error::Forbidden {
             message: error_message(&body).unwrap_or_else(|| body.clone()),
         },
         StatusCode::NOT_FOUND => Error::NotFound {
@@ -379,6 +467,20 @@ async fn decode<T: DeserializeOwned>(resp: Response, limit: u64) -> Result<T> {
             body,
         },
     })
+}
+
+/// `Retry-After` is either delay-seconds or an HTTP date (RFC 9110 §10.2.3).
+fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(
+        (at.with_timezone(&chrono::Utc) - now)
+            .to_std()
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
 /// Reads the body, giving up as soon as it is known to exceed `limit` so an

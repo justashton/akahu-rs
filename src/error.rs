@@ -7,11 +7,19 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// 401/403: the app token, app secret or user token was rejected.
-    #[error("Akahu authentication failed (HTTP {status}): {message}")]
-    Auth { status: u16, message: String },
+    /// 401: the app token, app secret or user token was rejected, or the
+    /// user's consent was revoked. The user has to authorise again.
+    #[error("Akahu rejected the credentials (HTTP 401): {message}")]
+    Unauthorized { message: String },
 
-    /// 429: back off for `retry_after` (when Akahu sent a `Retry-After` header).
+    /// 403: the credentials are valid but not allowed this request, usually
+    /// because the app or the user's consent lacks a scope (for example
+    /// transactions). Other endpoints may still work with the same token.
+    #[error("Akahu refused access (HTTP 403): {message}")]
+    Forbidden { message: String },
+
+    /// 429: back off for `retry_after` (when Akahu sent a `Retry-After`
+    /// header, as seconds or an HTTP date).
     #[error("Akahu rate limit hit (retry after {retry_after:?})")]
     RateLimited { retry_after: Option<Duration> },
 
