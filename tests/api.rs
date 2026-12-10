@@ -460,7 +460,7 @@ async fn oauth_exchange_error_maps_to_auth() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, Error::Auth { status: 401, ref message } if message == "invalid_grant"),
+        matches!(err, Error::Unauthorized { ref message } if message == "invalid_grant"),
         "{err:?}"
     );
 }
@@ -568,7 +568,7 @@ async fn error_mapping() {
     assert!(err.is_retryable());
 
     let err = akahu.me().await.unwrap_err();
-    assert!(matches!(err, Error::Auth { status: 401, .. }));
+    assert!(matches!(err, Error::Unauthorized { .. }));
     assert!(!err.is_retryable());
 
     let err = akahu.refresh().all().await.unwrap_err();
@@ -759,4 +759,238 @@ async fn oversized_responses_are_refused() {
     ));
 
     assert_eq!(client(&server).accounts().list().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn forbidden_is_not_unauthorized() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/transactions/pending"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({ "success": false, "message": "Forbidden" })),
+        )
+        .mount(&server)
+        .await;
+
+    let err = client(&server).transactions().pending().await.unwrap_err();
+
+    assert!(matches!(err, Error::Forbidden { ref message } if message == "Forbidden"));
+    assert!(!err.is_retryable());
+}
+
+#[tokio::test]
+async fn retry_after_may_be_an_http_date() {
+    let server = MockServer::start().await;
+    let at = Utc::now() + akahu::chrono::Duration::seconds(30);
+    Mock::given(method("GET"))
+        .and(path("/v1/accounts"))
+        .respond_with(
+            ResponseTemplate::new(429).insert_header("retry-after", at.to_rfc2822().as_str()),
+        )
+        .mount(&server)
+        .await;
+
+    let err = client(&server).accounts().list().await.unwrap_err();
+
+    let Error::RateLimited {
+        retry_after: Some(wait),
+    } = err
+    else {
+        panic!("expected a rate limit, got {err:?}");
+    };
+    assert!(
+        wait > Duration::from_secs(25) && wait <= Duration::from_secs(30),
+        "{wait:?}"
+    );
+}
+
+#[tokio::test]
+async fn transactions_by_ids() {
+    let server = MockServer::start().await;
+    let (bearer, id) = user_auth();
+    Mock::given(method("POST"))
+        .and(path("/v1/transactions/ids"))
+        .and(bearer)
+        .and(id)
+        .and(body_json(json!(["trans_1", "trans_2"])))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "items": [fixture("transaction.json")],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let akahu = client(&server);
+    let txs = akahu
+        .transactions()
+        .by_ids(&["trans_1", "trans_2"])
+        .await
+        .unwrap();
+    let none = akahu.transactions().by_ids(&[] as &[&str]).await.unwrap();
+
+    assert_eq!(txs.len(), 1);
+    assert!(none.is_empty());
+}
+
+#[test]
+fn foreign_currency_conversion_decodes_and_bad_meta_is_dropped() {
+    let mut tx = fixture("transaction.json");
+    tx["meta"] = json!({
+        "card_suffix": "1234",
+        "conversion": { "amount": -20.5, "currency": "AUD", "rate": 1.0921 },
+    });
+    let tx: akahu::Transaction = serde_json::from_value(tx).unwrap();
+    let conversion = tx.meta.unwrap().conversion.unwrap();
+    assert_eq!(conversion.amount, dec("-20.5"));
+    assert_eq!(conversion.currency, "AUD");
+    assert_eq!(conversion.rate, dec("1.0921"));
+
+    let mut tx = fixture("transaction.json");
+    tx["meta"] = json!("not an object");
+    let tx: akahu::Transaction = serde_json::from_value(tx).unwrap();
+    assert!(tx.meta.is_none());
+}
+
+fn retrying(server: &MockServer) -> Client {
+    Client::builder(APP)
+        .user_token(USER)
+        .base_url(format!("{}/v1", server.uri()))
+        .retry(akahu::RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(20),
+        })
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reads_are_retried_after_a_rate_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/accounts"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "success": true, "items": [] })),
+        )
+        .mount(&server)
+        .await;
+
+    let accounts = retrying(&server).accounts().list().await.unwrap();
+
+    assert!(accounts.is_empty());
+}
+
+#[tokio::test]
+async fn retries_stop_after_max_attempts() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/me"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let err = retrying(&server).me().await.unwrap_err();
+
+    assert!(matches!(err, Error::Api { status: 503, .. }));
+}
+
+#[tokio::test]
+async fn a_long_retry_after_is_returned_not_slept() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/me"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = retrying(&server).me().await.unwrap_err();
+
+    assert!(matches!(err, Error::RateLimited { .. }));
+}
+
+#[tokio::test]
+async fn writes_and_client_errors_are_never_retried() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/refresh"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/transactions/pending"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let akahu = retrying(&server);
+
+    assert!(akahu.refresh().all().await.is_err());
+    assert!(akahu.transactions().pending().await.is_err());
+}
+
+#[derive(Default)]
+struct CountingThrottle {
+    acquired: std::sync::atomic::AtomicUsize,
+    limited: std::sync::Mutex<Vec<Option<Duration>>>,
+}
+
+impl akahu::Throttle for CountingThrottle {
+    fn acquire(&self) -> akahu::futures_util::future::BoxFuture<'_, ()> {
+        self.acquired
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }
+
+    fn rate_limited(&self, retry_after: Option<Duration>) {
+        self.limited.lock().unwrap().push(retry_after);
+    }
+}
+
+#[tokio::test]
+async fn the_throttle_sees_every_attempt_and_every_rate_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/accounts"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "success": true, "items": [] })),
+        )
+        .mount(&server)
+        .await;
+    let throttle = std::sync::Arc::new(CountingThrottle::default());
+    let akahu = Client::builder(APP)
+        .user_token(USER)
+        .base_url(format!("{}/v1", server.uri()))
+        .retry(akahu::RetryPolicy::default())
+        .throttle(throttle.clone())
+        .build()
+        .unwrap();
+
+    akahu.accounts().list().await.unwrap();
+
+    assert_eq!(
+        throttle.acquired.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        *throttle.limited.lock().unwrap(),
+        vec![Some(Duration::ZERO)]
+    );
 }

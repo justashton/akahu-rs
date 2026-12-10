@@ -456,7 +456,13 @@ pub struct Transaction {
     pub merchant: Option<Merchant>,
     #[serde(default)]
     pub category: Option<Category>,
-    #[serde(default)]
+    /// Payment details and other extras. `None` when Akahu sent none, or sent
+    /// a shape this SDK can't read, so `meta` never fails the transaction.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub meta: Option<TransactionMeta>,
 }
 
@@ -533,6 +539,23 @@ pub struct TransactionMeta {
     pub card_suffix: Option<String>,
     #[serde(default)]
     pub logo: Option<String>,
+    /// The original foreign-currency amount, for transactions made in another currency.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conversion: Option<Conversion>,
+}
+
+/// A foreign-currency transaction's original amount and the rate the bank used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Conversion {
+    #[serde(with = "decimal")]
+    pub amount: Decimal,
+    pub currency: String,
+    #[serde(with = "decimal")]
+    pub rate: Decimal,
 }
 
 /// The user who granted access (`GET /me`).

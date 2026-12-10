@@ -61,6 +61,9 @@ let page = user.transactions().list_page(start, end, None).await?;   // page.nex
 
 let pending = user.transactions().pending().await?;
 
+// Exactly these ids, such as a webhook's new_transaction_ids
+let txs = user.transactions().by_ids(&["trans_..."]).await?;
+
 // Per account
 let acc_txs = user.accounts().transactions("acc_...").list(start, end);
 let acc_pending = user.accounts().transactions("acc_...").pending().await?;
@@ -133,8 +136,9 @@ How to respond to Akahu, depending on what `verify` returns:
 
 | Variant | When |
 |---|---|
-| `Auth { status, message }` | 401 / 403 |
-| `RateLimited { retry_after }` | 429. `retry_after` comes from the `Retry-After` header |
+| `Unauthorized { message }` | 401. The token or app credentials were rejected, or consent was revoked |
+| `Forbidden { message }` | 403. Valid credentials without the scope for this request (for example transactions) |
+| `RateLimited { retry_after }` | 429. `retry_after` comes from the `Retry-After` header (seconds or an HTTP date) |
 | `NotFound { message }` | 404 |
 | `Api { status, body }` | Any other non-2xx response |
 | `Transport(reqwest::Error)` | Network, TLS or timeout errors |
@@ -145,6 +149,12 @@ How to respond to Akahu, depending on what `verify` returns:
 | `WebhookKeyLookupBusy` | Too many signing-key lookups are in progress. Retryable |
 
 `err.is_retryable()` is true for rate limits, 5xx responses, transport errors and `WebhookKeyLookupBusy`.
+
+## Retries and rate limits
+
+Retries are off by default. `ClientBuilder::retry(RetryPolicy { .. })` retries read requests (`GET`, and `transactions().by_ids`) on a 429, 5xx or transport error, with exponential backoff and full jitter. A `Retry-After` longer than `max_delay` is returned as `Error::RateLimited` instead of slept on, so a job can reschedule itself. Writes such as `refresh` are never retried.
+
+`ClientBuilder::throttle(Arc<dyn Throttle>)` sends every attempt through your own limiter first (`acquire`), and reports each 429 to it (`rate_limited`), so one budget can be shared across workers.
 
 ## Development
 
